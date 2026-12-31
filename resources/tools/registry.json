@@ -5738,9 +5738,9 @@
       {
         "name": "action",
         "type": "string",
-        "required": false,
-        "default": "position",
-        "desc": "操作类型：position=定位 / move=方向短租约 / zoom=连续变焦 / center=回中 / stop=停止 / photo=拍照 / thermal=单次测温",
+        "required": true,
+        "default": null,
+        "desc": "要做什么操作？中英文都支持：定位（position，如 水平 90 度 / 俯仰 -15 度并拍照）、方向微调（move，如 往右微调）、变焦（zoom，如 变焦放大）、回中（center）、停止（stop）、拍照（photo，可见光/红外）、单次测温（thermal）",
         "hints": [
           "position",
           "move",
@@ -5901,6 +5901,24 @@
         "mode": "operate"
       },
       {
+        "name": "alert_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "业务关联预警编号；仅显式传入时启用 60 秒业务幂等去重，未传时每次独立执行",
+        "hints": [],
+        "mode": "operate"
+      },
+      {
+        "name": "step_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "业务步骤编号（配合 alert_id 用于幂等键与审计关联）",
+        "hints": [],
+        "mode": "operate"
+      },
+      {
         "name": "progress_token",
         "type": "string",
         "required": false,
@@ -5914,7 +5932,7 @@
       {
         "id": "test",
         "name": "全功能测试",
-        "desc": "遍历 HM 通道 2/3，覆盖复位、定位、停止、方向短租约、可见光变焦、回中、拍照、结尾复位"
+        "desc": "全角度满幅自检（水平 90°/180°/270°、俯仰 ±90°、10x 变焦归倍、双光拍照与通道 3 双轴随动，带前置遥测检查与失败早停）"
       },
       {
         "id": "operate",
@@ -5932,5 +5950,136 @@
     "usage_count": 0,
     "created_at": "2026-12-08",
     "updated_at": "2026-12-16"
+  },
+  {
+    "id": "robot-action-dispatch",
+    "name": "机器狗云台复拍",
+    "version": "0.3.0",
+    "type": "function",
+    "language": "python",
+    "status": "active",
+    "spec_path": "definitions/robot-action-dispatch.md",
+    "impl_path": "implementations/robot-action-dispatch/",
+    "input_schema": {},
+    "output_schema": {},
+    "param_meta": [
+      {
+        "name": "modalities",
+        "type": "string",
+        "required": false,
+        "default": "visible",
+        "desc": "拍摄画面：可见光（visible，默认）、红外（ir），或两者都要（visible,ir / 可见光,红外）",
+        "hints": [],
+        "mode": "recapture_here"
+      },
+      {
+        "name": "alert_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "关联事件编号（alert_id，可选）",
+        "hints": [],
+        "mode": "recapture_here"
+      },
+      {
+        "name": "step_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "本轮复拍编号（step_id，可选，与 alert_id 同填时 60 秒内防重复执行）",
+        "hints": [],
+        "mode": "recapture_here"
+      },
+      {
+        "name": "adjust",
+        "type": "string",
+        "required": true,
+        "default": null,
+        "desc": "怎么调云台？中英文都支持，如：往下小步（down / small）、向左俯拍（left / down）、拉近放大（zoom in）、往右大步拍可见光和红外（right / large / visible,ir）",
+        "hints": [],
+        "mode": "adjust_and_capture"
+      },
+      {
+        "name": "modalities",
+        "type": "string",
+        "required": false,
+        "default": "visible",
+        "desc": "拍摄画面：可见光（visible，默认）、红外（ir），或两者都要（visible,ir / 可见光,红外）",
+        "hints": [],
+        "mode": "adjust_and_capture"
+      },
+      {
+        "name": "alert_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "关联事件编号（alert_id，可选）",
+        "hints": [],
+        "mode": "adjust_and_capture"
+      },
+      {
+        "name": "step_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "本轮复拍编号（step_id，可选，与 alert_id 同填时 60 秒内防重复执行）",
+        "hints": [],
+        "mode": "adjust_and_capture"
+      },
+      {
+        "name": "modalities",
+        "type": "string",
+        "required": false,
+        "default": "visible",
+        "desc": "拍摄画面：可见光（visible，默认）、红外（ir），或两者都要（visible,ir / 可见光,红外）",
+        "hints": [],
+        "mode": "reset_and_capture"
+      },
+      {
+        "name": "alert_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "关联事件编号（alert_id，可选）",
+        "hints": [],
+        "mode": "reset_and_capture"
+      },
+      {
+        "name": "step_id",
+        "type": "string",
+        "required": false,
+        "default": null,
+        "desc": "本轮复拍编号（step_id，可选，与 alert_id 同填时 60 秒内防重复执行）",
+        "hints": [],
+        "mode": "reset_and_capture"
+      }
+    ],
+    "modes": [
+      {
+        "id": "recapture_here",
+        "name": "原地复拍",
+        "desc": "不动云台，直接重新拍照"
+      },
+      {
+        "id": "adjust_and_capture",
+        "name": "调整角度再拍",
+        "desc": "先按方向、幅度或变焦调整云台，再重新拍照"
+      },
+      {
+        "id": "reset_and_capture",
+        "name": "回中复拍",
+        "desc": "云台回到初始位置并恢复 1.0x 变焦后再重新拍照"
+      }
+    ],
+    "tags": [
+      "机器狗",
+      "云台",
+      "复拍",
+      "拍照",
+      "取证"
+    ],
+    "usage_count": 0,
+    "created_at": "2026-12-30",
+    "updated_at": "2026-12-30"
   }
 ]

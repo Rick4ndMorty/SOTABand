@@ -274,6 +274,7 @@ from resources.tools._robot import (
     caps as caps_mod,
     config,
     handlers,
+    hmtd_ws as hmtd_ws_mod,
     local_http,
     progress as progress_mod,
     state as state_mod,
@@ -312,9 +313,9 @@ def _prune_progress_files(data_dir: Path, keep: int = 50) -> None:
 # （translate_operate）负责；本文件只做步骤外壳与执行，dry_run 同样逐步骤过 actions 校验。
 _GIMBAL = {
     2: {"name": "双光谱云台可见光", "p": (0.0, 360.0), "t": (-90.0, 90.0),
-        "zoom_ok": True, "test_pan": (90.0, 180.0), "test_tilt": (30.0, -60.0)},
+        "zoom_ok": True, "test_pan": (90.0, 180.0, 270.0), "test_tilt": (90.0, -90.0)},
     3: {"name": "双光谱云台红外", "p": (0.0, 360.0), "t": (-90.0, 90.0),
-        "zoom_ok": False, "test_pan": (90.0, 180.0), "test_tilt": (30.0, -60.0)},
+        "zoom_ok": False, "test_pan": (90.0, 180.0, 270.0), "test_tilt": (90.0, -90.0)},
 }
 _CAMERA = {1: "HM 可见光", 2: "HM 红外"}
 _PHOTO_FOR_GIMBAL = {2: (1, 2), 3: (2,)}
@@ -415,48 +416,62 @@ def _parse_channels(raw, default=(2, 3)):
 def _plan_test(channels, include_photo):
     steps = [_step("robot_capabilities_get", {},
                    "查实时能力注册；未声明能力由 Adapter 返回 ACTION_UNSUPPORTED")]
-    for ch in channels:
-        g = _GIMBAL[ch]
-        name = g["name"]
-        # 文档：HM 回中回的是“设备初始位置，不是零位”；开头/结尾复位用 ptz_center，
-        # 不假设初始位置一定是 0/0/1。
-        steps.append(_step("ptz_center", {"channel": ch},
-                           f"{name} 回设备初始位置（不是零位）",
-                           ability="开头复位", channel=ch))
-        p1, p2 = g["test_pan"]
-        steps.append(_step("ptz_position_set", {"channel": ch, "p": p1},
-                           f"{name} 水平方向 1 到位", channel=ch))
-        steps.append(_step("ptz_position_set", {"channel": ch, "p": p2},
-                           f"{name} 水平方向 2 到位", channel=ch))
-        t1, t2 = g["test_tilt"]
-        steps.append(_step("ptz_position_set", {"channel": ch, "t": t1},
-                           f"{name} 俯仰向上到位", channel=ch))
-        steps.append(_step("ptz_position_set", {"channel": ch, "t": t2},
-                           f"{name} 俯仰向下到位", channel=ch))
-        steps.append(_step("ptz_stop", {"channel": ch},
-                           f"{name} 停止云台", channel=ch))
-        steps.append(_step("ptz_move", {"channel": ch, "direction": "right",
-                                        "duration_ms": 300, "speed": 20},
-                           f"{name} 方向短租约转动（到期/结束后自动 ptz_stop）",
-                           channel=ch))
-        if g["zoom_ok"]:
-            steps.append(_step("ptz_zoom", {"channel": ch, "direction": "in",
-                                            "duration_ms": 300},
-                               f"{name} 连续变焦拉近（结束后自动 ptz_stop）",
-                               channel=ch))
-            steps.append(_step("ptz_zoom", {"channel": ch, "direction": "out",
-                                            "duration_ms": 300},
-                               f"{name} 连续变焦拉远（结束后自动 ptz_stop）",
-                               channel=ch))
-        steps.append(_step("ptz_center", {"channel": ch},
-                           f"{name} 回中并读实时位置遥测确认稳定", channel=ch))
-        if include_photo:
-            for cam in _PHOTO_FOR_GIMBAL[ch]:
-                steps.append(_step("photo_capture", {"camera_channel": cam},
-                                   f"{name} 拍照（{_CAMERA[cam]}）", channel=ch))
-        steps.append(_step("ptz_center", {"channel": ch},
-                           f"{name} 结尾回设备初始位置（不是零位）",
-                           ability="结尾复位", channel=ch))
+    # 主通道走全角度满幅全链路（水平 90°/180°/270°、俯仰 +90°/-90°、10x 变焦归倍）；
+    # 共用物理云台的另一通道不重复全套动作，仅追加 3 步双轴大角度随动差异校验。
+    primary = 2 if 2 in channels else channels[0]
+    g = _GIMBAL[primary]
+    name = g["name"]
+    # 文档：HM 回中回的是“设备初始位置，不是零位”；开头/结尾复位用 ptz_center，
+    # 不假设初始位置一定是 0/0/1。
+    steps.append(_step("ptz_center", {"channel": primary},
+                       f"{name} 回设备初始位置（不是零位）",
+                       ability="开头复位", channel=primary))
+    for i, pan in enumerate(g["test_pan"], 1):
+        steps.append(_step("ptz_position_set", {"channel": primary, "p": pan},
+                           f"{name} 水平定位 {i}（{pan}°）到位", channel=primary))
+    for tilt in g["test_tilt"]:
+        direction_txt = "满幅向上" if tilt >= 0 else "满幅向下"
+        steps.append(_step("ptz_position_set", {"channel": primary, "t": tilt},
+                           f"{name} 俯仰{direction_txt}（{tilt}°）到位", channel=primary))
+    steps.append(_step("ptz_stop", {"channel": primary},
+                       f"{name} 停止云台", channel=primary))
+    steps.append(_step("ptz_move", {"channel": primary, "direction": "right",
+                                    "duration_ms": 500, "speed": 40},
+                       f"{name} 方向短租约转动（500ms / 速度 40，到期/结束后自动 ptz_stop）",
+                       channel=primary))
+    if g["zoom_ok"]:
+        steps.append(_step("ptz_zoom", {"channel": primary, "direction": "in",
+                                        "duration_ms": 500},
+                           f"{name} 连续变焦拉近（500ms，结束后自动 ptz_stop）",
+                           channel=primary))
+        steps.append(_step("ptz_zoom", {"channel": primary, "direction": "out",
+                                        "duration_ms": 500},
+                           f"{name} 连续变焦拉远（500ms，结束后自动 ptz_stop）",
+                           channel=primary))
+        steps.append(_step("ptz_position_set", {"channel": primary, "z": 10.0},
+                           f"{name} 大倍变焦定位（10.0x）到位",
+                           ability="变焦定位", channel=primary))
+        # 真机 ptz_center 不重置倍率，显式归倍避免残留倍率漂移
+        steps.append(_step("ptz_position_set", {"channel": primary, "z": 1.0},
+                           f"{name} 变焦显式归倍（1.0x）",
+                           ability="变焦归倍", channel=primary))
+    steps.append(_step("ptz_center", {"channel": primary},
+                       f"{name} 回中并读实时位置遥测确认稳定", channel=primary))
+    if include_photo:
+        for cam in _PHOTO_FOR_GIMBAL[primary]:
+            steps.append(_step("photo_capture", {"camera_channel": cam},
+                               f"{name} 拍照（{_CAMERA[cam]}）", channel=primary))
+    if 2 in channels and 3 in channels:
+        g3 = _GIMBAL[3]
+        n3 = g3["name"]
+        steps.append(_step("ptz_position_set", {"channel": 3, "p": 120.0, "t": -30.0},
+                           f"{n3} 共用云台双轴大角度随动（120.0° / -30.0°）",
+                           ability="通道 3 随动", channel=3))
+        steps.append(_step("ptz_stop", {"channel": 3},
+                           f"{n3} 停止云台", channel=3))
+        steps.append(_step("ptz_center", {"channel": 3},
+                           f"{n3} 结尾回设备初始位置（不是零位）",
+                           ability="结尾复位", channel=3))
     for i, s in enumerate(steps, 1):
         s["seq"] = i
     return steps
@@ -464,7 +479,8 @@ def _plan_test(channels, include_photo):
 
 _OPERATE_PARAM_NAMES = ("channel", "action", "pan_deg", "tilt_deg", "zoom",
                         "camera_channel", "photo_after", "direction",
-                        "duration_ms", "speed", "type", "points")
+                        "duration_ms", "speed", "type", "points",
+                        "alert_id", "step_id")
 
 _OPERATE_COMPLETION = {
     "thermal_measure_once": "单次测温，按请求编号关联温度事件",
@@ -529,6 +545,12 @@ def _terminal(result, tool_id):
     return (not reasons), reasons
 
 
+_NO_CLEANUP_CODES = frozenset({
+    "NOT_ONLINE", "INVALID_PARAMS", "PRECONDITION_FAILED",
+    "EXPIRED", "RATE_LIMITED", "ACTION_UNSUPPORTED", "DUPLICATE_REQUEST",
+})
+
+
 def _cleanup_after_failure(step, ctx, mode):
     """运动类步骤失败/未终态后收尾：补停云台，再尝试回中复原。
 
@@ -565,6 +587,8 @@ def _cleanup_after_failure(step, ctx, mode):
         for key in ("home_position", "clock", "sleeper", "deadline"):
             if key in ctx:
                 cleanup_ctx[key] = ctx[key]
+        if tool == "ptz_stop":
+            cleanup_ctx["_wait_stop_final"] = True
         try:
             tr = handlers.dispatch(tool, params, cleanup_ctx)
         except Exception as exc:
@@ -586,6 +610,9 @@ def _cleanup_after_failure(step, ctx, mode):
         }
 
     result = step.get("result") if isinstance(step.get("result"), dict) else {}
+    # 仅在指令可能已送达设备并驱动云台时补停/回中；前置拒绝、离线或限流直接跳过。
+    if result.get("phase") == "REJECTED" or result.get("code") in _NO_CLEANUP_CODES:
+        return None
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
     previous_stop = data.get("stop") if isinstance(data.get("stop"), dict) else None
     if (tool_id in ("ptz_move", "ptz_zoom")
@@ -619,7 +646,21 @@ def _cleanup_reason(seq, c):
             + (f"（{center.get('code')}）" if center.get("code") not in (None, "OK") else ""))
 
 
-def _run_steps(steps, mode, used, progress_token=None):
+def _optional_id(value, name: str, max_len: int = 128) -> tuple[str | None, str | None]:
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        return None, f"{name} 必须是字符串"
+    text = value.strip()
+    if not text:
+        return None, None
+    if len(text) > max_len:
+        return None, f"{name} 长度不能超过 {max_len} 字符"
+    return text, None
+
+
+def _run_steps(steps, mode, used, progress_token=None,
+               alert_id=None, step_id=None):
     try:
         cfg = config.load()
     except config.ConfigError as exc:
@@ -632,17 +673,15 @@ def _run_steps(steps, mode, used, progress_token=None):
     data_dir.mkdir(parents=True, exist_ok=True)
     db = store_mod.Store(str(data_dir / "adapter.db"))
     caps_obj = caps_mod.Caps(gw)
-    # 业务幂等：operate 按「规范化动作步骤」做 60 秒同参去重复用（与无关的
-    # 输入字段无关）；test 每次运行必须真正执行，使用一次性 alert_id。
+    # 业务幂等：只有上游显式传入 alert_id 时才启用 60 秒业务幂等；
+    # 未传 alert_id（如人工/脚本连续复拍）使用一次性编号，避免误吞合法复拍。
     if mode == "test":
-        alert_id = f"adhoc:ptz:test:{time.time_ns()}"
+        effective_alert_id = f"adhoc:ptz:test:{time.time_ns()}"
+    elif alert_id:
+        effective_alert_id = alert_id
     else:
-        seed = [{"tool_id": s.get("tool_id"), "params": s.get("params")} for s in steps]
-        used_digest = hashlib.sha256(
-            json.dumps(seed, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()[:16]
-        alert_id = f"adhoc:ptz:operate:{used_digest}"
-    mission_id = db.ensure_mission(alert_id)
+        effective_alert_id = f"adhoc:ptz:operate:{time.time_ns()}"
+    mission_id = db.ensure_mission(effective_alert_id)
     out_path = data_dir / "ptz-test"
     out_path.mkdir(parents=True, exist_ok=True)
     # TRADEOFF: 仅裁剪 progress-*.jsonl 与 adapter.db 流水，不自动删除 ptz-test/ 下拍照图片 |
@@ -669,6 +708,7 @@ def _run_steps(steps, mode, used, progress_token=None):
     home_position = None
     aborted = False
     budget_exhausted = False
+    consecutive_failures = 0
     round_deadline = time.monotonic() + ROUND_BUDGET_S
 
     def _mark_skipped_range(start_idx, reason_text):
@@ -689,13 +729,18 @@ def _run_steps(steps, mode, used, progress_token=None):
             s["dispatched"] = False
             s["finished"] = False
             continue
+        if step_id and mode == "operate":
+            eff_step_id = (step_id if len(steps) == 1
+                           else f"{step_id}-{s['seq']:02d}")
+        else:
+            eff_step_id = f"ptz-test-{mode}-{s['seq']:02d}"
         ctx = {
             "gw": gw,
             "store": db,
             "caps": caps_obj,
             "mission_id": mission_id,
-            "alert_id": alert_id,
-            "step_id": f"ptz-test-{mode}-{s['seq']:02d}",
+            "alert_id": effective_alert_id,
+            "step_id": eff_step_id,
             "out_dir": out_dir,
             "warnings": ["mission_placeholder"],
             "progress_file": progress_file,
@@ -762,14 +807,20 @@ def _run_steps(steps, mode, used, progress_token=None):
             step_ok, why = _terminal(tr, s["tool_id"])
             if step_ok:
                 passed += 1
+                consecutive_failures = 0
                 if s["tool_id"] == "ptz_center" and home_position is None:
                     reported = (tr.get("data") or {}).get("reported")
                     if isinstance(reported, dict) and any(
                             isinstance(reported.get(axis), (int, float))
-                            for axis in ("p", "t", "z")):
-                        home_position = {axis: reported.get(axis) for axis in ("p", "t", "z")}
+                            for axis in ("p", "t")):
+                        # 仅记录 p/t 两轴作为回中基准，避免 z 倍率残留卡死后续回中
+                        home_position = {
+                            axis: reported.get(axis) for axis in ("p", "t")
+                            if reported.get(axis) is not None
+                        }
             else:
                 broken += 1
+                consecutive_failures += 1
                 reasons.append(f"第 {s['seq']} 步 {s['tool_id']}：" + "；".join(why))
         step_code = tr.get("code")
         if step_code in _ABORT_CODES:
@@ -783,6 +834,27 @@ def _run_steps(steps, mode, used, progress_token=None):
             progress_mod.emit(ctx, f"收到 {step_code}，立即让渡并中止剩余步骤")
             _mark_skipped_range(idx + 1, f"因 {step_code} 让渡中止，不再下发")
             break
+        # 前置遥测健康检查：test 模式第 1 步能力查询后若读不到 LIVE 云台位置，
+        # 不下发任何运动指令，直接安全早停。
+        if (mode == "test" and s["tool_id"] == "robot_capabilities_get"
+                and idx < len(steps) - 1):
+            pre_ptz = None
+            pre_err = None
+            try:
+                pre_snap = gw.status() or {}
+                pre_ptz = caps_mod.ptz_from_snapshot(pre_snap)
+                if pre_ptz is None:
+                    pre_err = hmtd_ws_mod.LAST_ERROR or (
+                        f"遥测状态={caps_mod.position_quality(pre_snap).get('status') or 'UNKNOWN'}"
+                    )
+            except Exception as exc:
+                pre_err = f"{type(exc).__name__}: {exc}"
+            if pre_ptz is None:
+                msg = f"前置云台遥测不可用（{pre_err}），未下发任何运动指令，提前中止自检"
+                reasons.append(msg)
+                progress_mod.emit(ctx, msg)
+                _mark_skipped_range(idx + 1, "前置云台遥测不可用，跳过全部运动步骤")
+                break
         if not step_ok:
             c = _cleanup_after_failure(s, ctx, mode)
             if c is not None:
@@ -794,6 +866,12 @@ def _run_steps(steps, mode, used, progress_token=None):
             if mode == "operate":
                 # operate 的连续动作存在目标依赖（如定位后拍照），前序失败不在错误位姿继续取证
                 _mark_skipped_range(idx + 1, "前序 operate 步骤未成功，跳过依赖后续动作")
+                break
+            if mode == "test" and consecutive_failures >= 2 and idx < len(steps) - 1:
+                msg = "连续 2 步失败，为保护设备提前中止剩余自检步骤"
+                reasons.append(msg)
+                progress_mod.emit(ctx, msg)
+                _mark_skipped_range(idx + 1, msg)
                 break
         if idx < len(steps) - 1 and STEP_INTERVAL_S > 0 and not s.get("unavailable"):
             remaining = round_deadline - time.monotonic()
@@ -833,6 +911,128 @@ def _run_steps(steps, mode, used, progress_token=None):
     }
     return _text("success" if chain_ok else "failed", message, report)
 
+_STD_OPERATE_ACTIONS = frozenset(
+    {"position", "move", "zoom", "center", "stop", "photo", "thermal"}
+)
+
+
+def _parse_natural_operate(raw: dict) -> dict:
+    """把自然中文操作短语翻译成 operate 标准字段；已有显式参数优先，不覆盖。"""
+    act = raw.get("action")
+    if act is None or not isinstance(act, str):
+        return raw
+    text = act.strip()
+    if not text or text.lower() in _STD_OPERATE_ACTIONS:
+        return raw
+
+    out = dict(raw)
+    low = text.lower()
+
+    def _has_val(key: str) -> bool:
+        v = out.get(key)
+        return v is not None and (not isinstance(v, str) or v.strip() != "")
+
+    def _set_if_missing(key: str, val) -> None:
+        if not _has_val(key):
+            out[key] = val
+
+    # 1. 回中 / 停止（排除“不停”）
+    if any(w in text for w in ("回中", "回正", "归位", "复位")):
+        out["action"] = "center"
+        if ("通道3" in text.replace(" ", "") or "红外通道" in text) and not _has_val("channel"):
+            out["channel"] = 3
+        return out
+    if "停止" in text or "急停" in text or ("停" in text and "不停" not in text):
+        out["action"] = "stop"
+        if ("通道3" in text.replace(" ", "") or "红外通道" in text) and not _has_val("channel"):
+            out["channel"] = 3
+        return out
+
+    # 2. 单次测温
+    if any(w in text for w in ("测温", "温度")):
+        out["action"] = "thermal"
+        is_region = any(w in text for w in ("区域", "矩形"))
+        _set_if_missing("type", "region" if is_region else "point")
+        if not _has_val("points"):
+            nums = [int(x) for x in re.findall(r"\d+", text)]
+            if is_region and len(nums) >= 4:
+                out["points"] = nums[:4]
+            elif not is_region and len(nums) >= 2:
+                out["points"] = nums[:2]
+        return out
+
+    # 3. 定位（含角度/倍率数字或“定位”）
+    pan_m = re.search(r"(?:水平|偏航|航向|pan)\s*[=:：为到]?\s*(-?\d+(?:\.\d+)?)", text, flags=re.I)
+    tilt_m = re.search(r"(?:俯仰|倾斜|tilt)\s*[=:：为到]?\s*(-?\d+(?:\.\d+)?)", text, flags=re.I)
+    zoom_m = re.search(r"(?:变焦|倍率|变倍|zoom)\s*[=:：为到]?\s*(\d+(?:\.\d+)?)", text, flags=re.I)
+    move_to_m = re.search(r"(?:定位到|转到)\s*(-?\d+(?:\.\d+)?)", text)
+    if pan_m or tilt_m or zoom_m or move_to_m or "定位" in text:
+        out["action"] = "position"
+        if pan_m:
+            _set_if_missing("pan_deg", float(pan_m.group(1)))
+        elif move_to_m:
+            _set_if_missing("pan_deg", float(move_to_m.group(1)))
+        if tilt_m:
+            _set_if_missing("tilt_deg", float(tilt_m.group(1)))
+        if zoom_m:
+            _set_if_missing("zoom", float(zoom_m.group(1)))
+        if any(w in text for w in ("拍照", "抓拍", "拍张", "拍")):
+            _set_if_missing("photo_after", True)
+            if any(w in text for w in ("红外", "热成像")):
+                _set_if_missing("camera_channel", 2)
+        if ("通道3" in text.replace(" ", "") or "红外通道" in text) and not _has_val("channel"):
+            out["channel"] = 3
+        return out
+
+    # 4. 连续变焦
+    if any(w in text for w in ("放大", "拉近")):
+        out["action"] = "zoom"
+        _set_if_missing("direction", "in")
+    elif any(w in text for w in ("缩小", "拉远")):
+        out["action"] = "zoom"
+        _set_if_missing("direction", "out")
+    if out.get("action") == "zoom":
+        dur_m = re.search(r"(\d+)\s*(?:ms|毫秒)", low)
+        if dur_m:
+            _set_if_missing("duration_ms", int(dur_m.group(1)))
+        return out
+
+    # 5. 方向短租约微调（先剥离口语虚词）
+    probe = text
+    for filler in ("一下子", "一下", "拍下", "调下", "转下", "看下"):
+        probe = probe.replace(filler, "")
+    direction = None
+    if "左" in probe:
+        direction = "left"
+    elif "右" in probe:
+        direction = "right"
+    elif any(w in probe for w in ("上", "仰", "抬")):
+        direction = "up"
+    elif any(w in probe for w in ("下", "俯", "低")):
+        direction = "down"
+    if direction is not None:
+        out["action"] = "move"
+        _set_if_missing("direction", direction)
+        dur_m = re.search(r"(\d+)\s*(?:ms|毫秒)", low)
+        if dur_m:
+            _set_if_missing("duration_ms", int(dur_m.group(1)))
+        spd_m = re.search(r"速度\s*(\d+)", text)
+        if spd_m:
+            _set_if_missing("speed", int(spd_m.group(1)))
+        if ("通道3" in text.replace(" ", "") or "红外通道" in text) and not _has_val("channel"):
+            out["channel"] = 3
+        return out
+
+    # 6. 拍照
+    if any(w in text for w in ("拍照", "抓拍", "拍张", "拍")):
+        out["action"] = "photo"
+        _set_if_missing("camera_channel", 2 if any(w in text for w in ("红外", "热成像")) else 1)
+        return out
+
+    # 未识别的短语保持原样，交给 actions.translate_operate 报错
+    return raw
+
+
 def _execute_impl(kwargs):
     # 默认必须是安全的单动作模式；全量验收（24 步大幅转动）必须显式传 mode=test。
     mode = str(kwargs.get("mode", "operate") or "operate").strip().lower()
@@ -851,6 +1051,8 @@ def _execute_impl(kwargs):
     except actions.ParamError as exc:
         return _fail(str(exc))
 
+    alert_id = None
+    step_id = None
     if mode == "test":
         channels, ch_err = _parse_channels(kwargs.get("channels"))
         if ch_err:
@@ -865,8 +1067,14 @@ def _execute_impl(kwargs):
                 "channel": channels[0], "include_photo": include_photo,
                 "dry_run": dry_run}
     else:
+        alert_id, a_err = _optional_id(kwargs.get("alert_id"), "alert_id")
+        if a_err:
+            return _fail(a_err)
+        step_id, s_err = _optional_id(kwargs.get("step_id"), "step_id")
+        if s_err:
+            return _fail(s_err)
         try:
-            translated = actions.translate_operate({
+            raw_operate = _parse_natural_operate({
                 "channel": kwargs.get("channel"),
                 "action": kwargs.get("action"),
                 "pan_deg": kwargs.get("pan_deg"),
@@ -880,10 +1088,15 @@ def _execute_impl(kwargs):
                 "type": kwargs.get("type"),
                 "points": kwargs.get("points"),
             })
+            translated = actions.translate_operate(raw_operate)
         except actions.ParamError as exc:
             return _fail(str(exc))
         steps = _plan_operate(translated["steps"])
         used = {"mode": mode, **translated["used_params"], "dry_run": dry_run}
+        if alert_id is not None:
+            used["alert_id"] = alert_id
+        if step_id is not None:
+            used["step_id"] = step_id
 
     if dry_run:
         # dry_run 不读配置、不连网关，但参数边界校验必须与真实执行一致（走 actions）。
@@ -903,7 +1116,8 @@ def _execute_impl(kwargs):
             "reasons": ["只生成计划，未下发任何控制指令"],
             "tool_audit": _audit(used, False)})
 
-    return _run_steps(steps, mode, used, kwargs.get("progress_token"))
+    return _run_steps(steps, mode, used, kwargs.get("progress_token"),
+                      alert_id=alert_id, step_id=step_id)
 
 
 def execute(**kwargs) -> dict:

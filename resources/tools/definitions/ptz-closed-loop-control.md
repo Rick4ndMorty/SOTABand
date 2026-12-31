@@ -17,7 +17,7 @@ updated: 2026-12-23
 
 两种模式（未显式指定 `mode` 时默认 `operate`；`test` 需显式指定）：
 
-- **test（全功能测试，需显式指定）**：遍历 HM（海康双光谱云台）通道 2/3（`channels` 默认 `2,3`），每通道覆盖当前 Adapter 支持的动作：能力查询 → 开头复位 → 水平双向 → 俯仰双向 → 停止 → 方向短租约 `ptz_move` → 可见光连续变焦 `ptz_zoom`（仅通道 2）→ 回中 `ptz_center` → 可见光/红外拍照 → 结尾复位。
+- **test（全功能测试，需显式指定）**：面向真机现场的全角度满幅自检（默认 `channels="2,3"` 共 19 步）：能力查询 → 前置云台遥测 `LIVE` 检查 → 主通道（优先 2）开头复位、水平全周（`90°`/`180°`/`270°`）与俯仰满幅（`+90°`/`-90°`）、停止、方向短租约 `ptz_move`（`500ms`/`40`）、可见光连续变焦 `ptz_zoom`（`500ms`）、大倍变焦 `10.0x` 与显式归倍 `1.0x`、回中 `ptz_center`、可见光/红外拍照 → 通道 3 双轴大角随动（`120°`/`-30°`）、停止与结尾复位。
 - **operate（按参数操作，默认模式）**：按参数执行单个动作：云台绝对定位（可跟拍）、方向短租约、连续变焦、回中、停止、拍照、单次测温。
 
 本期范围说明：本机当前只有狗本体相机（本地通道 0）与 HM 双光谱云台（可见光通道 2、红外通道 3）；不存在可用的 K40T 通道 1，不测通道 1。`ptz_move`/`ptz_zoom` 为短租约动作（时长 100–500 毫秒），网关到期自动停，Adapter 结束后自动补发一次 `ptz_stop`，单次有效、禁止无限续发、禁止自动重试；`ptz_center` 回设备初始位置（不是改零位），HM 回执不等于到位，必须读实时位置遥测确认稳定。网关地址与令牌从项目根 `.env.robot.local` 的 `ROBOT_GATEWAY_URL` / `ROBOT_TOKEN` 读取（工具每次调用直接读文件，不读进程环境变量），未配置直接报错，不默认连任何网关。
@@ -26,7 +26,7 @@ updated: 2026-12-23
 
 ### 模式 1：全功能测试（test）
 
-需显式指定 `mode=test` 才执行（默认模式为 `operate`，不会自动跑全量）。按通道依次执行串行动作，每步必须等上一步返回终态后再间隔 1 秒发下一步；任一步失败或未返回终态计入断链，先对该步收尾（补发 `ptz_stop`；运动类步骤再尝试回中复原），然后继续执行后续步骤，不中止整个计划；未声明能力的通道其余步骤跳过、不计断链。测试模式下首次成功回中后的稳定位置记为设备初始基准，后续回中同时要求回到该基准；定位要求遥测 `LIVE`。
+需显式指定 `mode=test` 才执行（默认模式为 `operate`，不会自动跑全量）。第 1 步能力查询后先核验云台实时位置遥测 `LIVE`（不可用则 0 运动指令早停）；共用物理云台的通道 3 不重复整套大转，仅做随动/停止/结尾复位 3 步校验。每步必须等上一步返回终态后再间隔 1 秒发下一步；单步失败计入断链并先收尾（补发 `ptz_stop`；运动类步骤再尝试回中复原）后继续下一步；连续 2 步失败时提前中止剩余步骤以保护设备；未声明能力的通道其余步骤跳过、不计断链。测试模式下首次成功回中后的稳定 `p/t` 位置记为设备初始基准（不卡 `z` 倍率），后续回中同时要求回到该基准；定位要求遥测 `LIVE`。
 
 #### 输入规范
 
@@ -72,7 +72,7 @@ updated: 2026-12-23
 | 参数名 | 类型 | 必填 | 默认值 | 说明 |
 |--------|------|------|--------|------|
 | channel | int | 否 | 2 | 云台通道：2=HM 可见光，3=HM 红外；仅 position/move/zoom/center/stop 使用，photo/thermal 忽略该参数（报告 used_params 里为 null） |
-| action | string | 否 | position | 动作：position / move / zoom / center / stop / photo / thermal |
+| action | string | 是 | - | 要做什么操作？中英文都支持：定位（position，如 水平 90 度 / 俯仰 -15 度并拍照）、方向微调（move，如 往右微调）、变焦（zoom，如 变焦放大）、回中（center）、停止（stop）、拍照（photo，可见光/红外）、单次测温（thermal） |
 | pan_deg | float | 否 | - | 水平角（度），范围 0–360 |
 | tilt_deg | float | 否 | - | 俯仰角（度），范围 -90–90 |
 | zoom | float | 否 | - | 变焦倍率，仅通道 2，范围 1–32 |
@@ -84,6 +84,8 @@ updated: 2026-12-23
 | points | list | 否 | - | action=thermal 时必填：归一化坐标 0–1000 整数，point 传 `[x,y]`，region 传 `[x1,y1,x2,y2]` |
 | photo_after | bool | 否 | false | action=position 时定位后是否拍照 |
 | dry_run | bool | 否 | false | 只生成计划、不读配置、不下发任何指令 |
+| alert_id | string | 否 | - | 业务关联预警编号；仅显式传入时启用 60 秒业务幂等去重，未传时每次独立执行 |
+| step_id | string | 否 | - | 业务步骤编号（配合 alert_id 用于幂等键与审计关联） |
 | progress_token | string | 否 | 工具自生成 | 本次运行的进度标识，仅允许 1–80 位字母/数字/`_`/`-`；实时进度写 `progress-<progress_token>.jsonl`，非法值忽略并自生成 |
 
 `action=position` 时 `pan_deg` / `tilt_deg` / `zoom` 至少填一个；`action=zoom` 仅支持通道 2；`action=thermal` 时 `type` 与 `points` 必填。
@@ -107,7 +109,7 @@ updated: 2026-12-23
 {
   "status": "success",
   "output_format": "text",
-  "message": "云台全功能测试：尝试 24 步 / 通过 24 步 / 断链 0 步，链路完整",
+  "message": "云台全功能测试：尝试 19 步 / 通过 19 步 / 断链 0 步，链路完整",
   "data": {"text": "<报告 JSON 字符串>"}
 }
 ```
@@ -125,7 +127,7 @@ updated: 2026-12-23
 - 不返回令牌、下载链接或图片 Base64；拍照步骤的结果数据会包含本地落盘的绝对路径 `local_path` 与 `sha256`。
 - 拍照下载后会解析照片 EXIF `ImageDescription`（真机版本化 JSON：pose/ptz/ts/task_id 等）：`pose`/`ptz` 优先取 EXIF 中的拍摄时刻值，无 EXIF 再回退网关回执/状态快照；`data.exif` 保存解析结果。若 EXIF 标记 `synthetic=true`（测试媒体），则 `data.synthetic=true` 且 `warnings` 带 `synthetic_media`，调用方可识别测试媒体。
 - 所有报文由 Adapter 生成，业务参数不夹带 `id/ts/ttl_ms/mission_id/step_id/version`。
-- 业务幂等：`operate` 模式按 `mode` + 规范化动作步骤（内部动作名 + 规范参数）稳定摘要生成临时 `alert_id`（`adhoc:ptz:operate:<摘要>`）传给处理器（与无关输入字段无关，例如拍照时 `channel` 取 2 或 3 复用同一请求）；`mission_id` 通过 `store.ensure_mission(alert_id)` 与同一业务编号绑定；**上次结果为成功时**相同调用 60 秒内复用原请求编号与结果（步骤结果 warnings 带 `dedup_reused`），**上次结果为失败/超时或拍照 `download_state=FAILED` 等未成功状态时不占用幂等窗口，同参重试下发新请求（新请求编号）**；参数不同则是新请求；`test` 模式每次运行使用一次性 `alert_id`（`adhoc:ptz:test:<时间>`），重复运行会真正重新执行，不复用上次缓存。失败后的收尾 `ptz_stop`/`ptz_center` 不参与 60 秒业务幂等复用，每次真实下发。
+- 业务幂等：`operate` 模式仅在调用方显式传入 `alert_id`（可配合 `step_id`）时启用 60 秒业务幂等去重；**上次结果为成功时**相同调用 60 秒内复用原请求编号与结果（步骤结果 warnings 带 `dedup_reused`），**上次结果为失败/超时或拍照 `download_state=FAILED` 等未成功状态时不占用幂等窗口，同参重试下发新请求（新请求编号）**。未传 `alert_id` 时使用一次性编号，保证 60 秒内合法连续复拍/微调都会实际下发；`test` 模式同样每次使用一次性 `alert_id`。失败后的收尾 `ptz_stop`/`ptz_center` 不参与 60 秒业务幂等复用，每次真实下发。
 
 ## 4. 依赖环境
 

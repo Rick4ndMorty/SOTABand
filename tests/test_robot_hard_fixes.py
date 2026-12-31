@@ -299,7 +299,8 @@ def _run_tool_main(tmp_path, kwargs, gw, monkeypatch, dl_side_effect=None):
 def test_operate_retry_cleanup_actually_resends_stop_and_center(tmp_path, monkeypatch):
     tmp = tmp_path / "shared"
     tmp.mkdir()
-    gw = _ToolSimGw(_snap(), override={"ptz_position": ("REJECTED", "SDK_REJECTED")})
+    # 模拟已受理后设备执行失败，触发补停/回中并验证重试不被 60s 业务幂等吞掉
+    gw = _ToolSimGw(_snap(), override={"ptz_position": ("FAILED", "SDK_REJECTED")})
     st1, rep1 = _run_tool_main(tmp, {"mode": "operate", "action": "position", "channel": 2, "pan_deg": 30}, gw, monkeypatch)
     submits1 = len(gw.submits)
     st2, rep2 = _run_tool_main(tmp, {"mode": "operate", "action": "position", "channel": 2, "pan_deg": 30}, gw, monkeypatch)
