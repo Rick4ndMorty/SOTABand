@@ -116,3 +116,9 @@ def test_success_receipt_missing_code_is_not_ok():
     out4 = result.build(tool="ptz_move", request_id="r7", mission_id="M1",
                         step_id="s1", receipt=normal)
     assert out4["phase"] == "SUCCEEDED" and out4["code"] == "OK"
+
+
+def test_ptz_budgets_cover_full_range_travel():
+    """2026-12-30 真机满幅俯仰 180° 约 18–19s、WS 刷新 2.7–2.8s，预算留足至 35s。"""
+    assert state.CompletionRule.for_tool("ptz_position_set").budget_ms == 35000
+    assert state.CompletionRule.for_tool("ptz_center").budget_ms == 35000

@@ -957,3 +957,282 @@ def test_success_receipt_without_code_is_not_treated_as_success(tmp_path):
     assert out2["phase"] == "FAILED"
     assert out2["code"] == "INTERNAL_ERROR"
     assert "回执 code 非 OK" in (out2["message"] or "")
+
+
+def test_submit_timeout_reconciles_via_query(tmp_path):
+    """POST 提交超时后先按同一 request_id 查回执对账，已成功则不再判 TIMEOUT。"""
+    from resources.tools._robot.local_http import GatewayError
+
+    gw = FakeGw()
+    queried = []
+
+    def submit_timeout(topic, env):
+        rid = env["id"]
+        gw.submitted.append((topic, env))
+        gw.receipts[rid] = FakeGw._receipt(rid, "SUCCEEDED", True, "OK", "sdk")
+        raise GatewayError("read timeout", timed_out=True)
+
+    def query_track(rid, topic="control"):
+        queried.append(rid)
+        body = gw.receipts.get(rid)
+        return {"status_code": 200, "body": body} if body else None
+
+    gw.submit = submit_timeout
+    gw.query = query_track
+    out = handlers.dispatch("ptz_stop", {"channel": 2}, _ctx(gw, tmp_path))
+    assert out["phase"] == "SUCCEEDED" and out["code"] == "OK"
+    assert queried == [out["request_id"]]
+    assert "submit_timeout_reconciled" in out["warnings"]
+    assert len(gw.submitted) == 1  # 不重发
+
+
+def test_photo_submit_timeout_reconciles_via_media_list(tmp_path, monkeypatch):
+    """拍照提交超时且 query 404 时，按 request_id 反查媒体库兜底拿 file_id 并下载。"""
+    from resources.tools._robot.local_http import GatewayError
+
+    gw = FakeGw()
+
+    def submit_timeout(topic, env):
+        gw.submitted.append((topic, env))
+        gw.media_items = [{
+            "id": "file-reconciled-1",
+            "file_name": "reconciled.jpg",
+            "request_id": env["id"],
+            "state": "ready",
+        }]
+        raise GatewayError("read timeout", timed_out=True)
+
+    def media_list(**filters):
+        rid = filters.get("request_id")
+        return {"items": [it for it in gw.media_items if it.get("request_id") == rid]}
+
+    def fake_download(gw_obj, file_id, out_dir, store=None, retry=1):
+        p = tmp_path / f"{file_id}.jpg"
+        p.write_bytes(b"\xff\xd8\xff\xe0test")
+        return {"file_id": file_id, "local_path": str(p), "sha256": "abc",
+                "size": p.stat().st_size, "download_state": "DOWNLOADED"}
+
+    gw.submit = submit_timeout
+    gw.query = lambda rid, topic="control": None
+    gw.media_list = media_list
+    monkeypatch.setattr("resources.tools._robot.media.download", fake_download)
+    out = handlers.dispatch("photo_capture", {"camera_channel": 1}, _ctx(gw, tmp_path))
+    assert out["phase"] == "SUCCEEDED" and out["code"] == "OK"
+    assert out["data"]["file_id"] == "file-reconciled-1"
+    assert out["data"]["download_state"] == "DOWNLOADED"
+    assert "submit_timeout_reconciled" in out["warnings"]
+    assert "media_timeout_reconciled" in out["warnings"]
+
+
+def test_photo_exif_pose_invalid_falls_back_to_status_navigation(tmp_path, monkeypatch):
+    """EXIF pose.valid=false 时回退到 /api/status.navigation 有效位姿；均无效则如实标 unavailable。"""
+    desc = {
+        "version": 1, "ts": 1798450567483,
+        "pose": {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0,
+                 "valid": False, "frame": "unknown", "yaw_unit": "rad",
+                 "source_time": None, "map_id": None},
+        "ptz": {"channel": 2, "p": 12.0, "t": -5.0, "z": 1.5,
+                "valid": True, "angle_unit": "deg", "zoom_unit": "ratio",
+                "source_time": 1798450567247},
+    }
+    jpeg = _jpeg_with_exif_description(json.dumps(desc, ensure_ascii=False))
+
+    def fake_download(gw_obj, file_id, out_dir, store=None, retry=1):
+        p = tmp_path / f"{file_id}.jpg"
+        p.write_bytes(jpeg)
+        return {"file_id": file_id, "local_path": str(p), "sha256": "abc",
+                "size": len(jpeg), "download_state": "DOWNLOADED"}
+
+    monkeypatch.setattr("resources.tools._robot.media.download", fake_download)
+
+    gw = FakeGw()
+    orig_status = gw.status
+
+    def status_with_nav():
+        s = orig_status()
+        s.pop("pose", None)
+        s["navigation"] = {
+            "live": True,
+            "mapId": "nav-map-9",
+            "navigation": {"x": 3.5, "y": -2.0, "z": 0.1, "yaw": 0.5, "calibrated": True},
+        }
+        return s
+
+    gw.status = status_with_nav
+    # 让回执不带 pose，确保回退目标一定是 /api/status.navigation
+    orig_submit = gw.submit
+
+    def submit_no_receipt_pose(topic, env):
+        res = orig_submit(topic, env)
+        if env["action"] == "media_library":
+            res["body"]["data"].pop("pose", None)
+        return res
+
+    gw.submit = submit_no_receipt_pose
+    out = handlers.dispatch("photo_capture", {"camera_channel": 1}, _ctx(gw, tmp_path))
+    assert out["phase"] == "SUCCEEDED"
+    assert out["data"]["pose_source"] == "status_navigation"
+    assert out["data"]["pose"]["valid"] is True
+    assert out["data"]["pose"]["x"] == 3.5
+    assert out["data"]["pose"]["map_id"] == "nav-map-9"
+    assert "exif_pose_invalid" in out["warnings"]
+
+    # 导航也无效时如实保留 valid=False，pose_source="unavailable"
+    gw2 = FakeGw()
+    orig_status2 = gw2.status
+
+    def status_nav_invalid():
+        s = orig_status2()
+        s.pop("pose", None)
+        s["navigation"] = {
+            "live": False, "mapId": None,
+            "navigation": {"x": 0.0, "y": 0.0, "z": 0.0, "yaw": 0.0, "calibrated": False},
+        }
+        return s
+
+    orig_submit2 = gw2.submit
+
+    def submit_no_receipt_pose2(topic, env):
+        res = orig_submit2(topic, env)
+        if env["action"] == "media_library":
+            res["body"]["data"].pop("pose", None)
+        return res
+
+    gw2.status = status_nav_invalid
+    gw2.submit = submit_no_receipt_pose2
+    out2 = handlers.dispatch("photo_capture", {"camera_channel": 1},
+                             _ctx(gw2, tmp_path, step_id="s-unavail"))
+    assert out2["data"]["pose"]["valid"] is False
+    assert out2["data"]["pose_source"] == "unavailable"
+
+
+def test_thermal_terminal_succeeded_without_value_returns_immediately(tmp_path):
+    """单次测温 POST 直接返回终态 SUCCEEDED 但本地无温度值时，查一次即返，不空转 25 秒。"""
+    gw = FakeGw()
+    sleeps = []
+
+    def submit_done(topic, env):
+        rid = env["id"]
+        receipt = FakeGw._receipt(rid, "SUCCEEDED", True, "OK", "gateway",
+                                  message="Thermal measurement completed")
+        gw.receipts[rid] = receipt
+        return {"status_code": 200, "body": receipt}
+
+    gw.submit = submit_done
+    clock = FakeClock()
+    out = handlers.dispatch(
+        "thermal_measure_once", {"type": "point", "points": [500, 500]},
+        _ctx(gw, tmp_path, clock=clock, sleeper=lambda s: sleeps.append(s)),
+    )
+    assert out["phase"] == "TIMEOUT" and out["code"] == "TIMEOUT"
+    assert sleeps == []
+
+
+def test_photo_submit_timeout_waits_for_capturing_to_become_ready_and_rejects_stuck_capturing(
+    tmp_path, monkeypatch
+):
+    """真机 12-28 §7.4：新拍媒体先处于 state=capturing/size=0，后转 ready。
+
+    - Case A: 首次 capturing、二次轮询 ready -> 仅在 ready 后才下载并成功；
+    - Case B: 一直 capturing 到预算耗尽 -> 返回 TIMEOUT 且不调用下载，附 photo_still_capturing。
+    """
+    from resources.tools._robot.local_http import GatewayError
+
+    # Case A: capturing -> ready
+    gw_a = FakeGw()
+    polls_a = []
+    downloaded_a = []
+
+    def submit_timeout_a(topic, env):
+        gw_a.submitted.append((topic, env))
+        raise GatewayError("read timeout", timed_out=True)
+
+    def media_list_a(**filters):
+        rid = filters.get("request_id")
+        polls_a.append(rid)
+        if len(polls_a) == 1:
+            return {"items": [{"id": "file-cap-1", "file_name": "cap.jpg",
+                               "request_id": rid, "state": "capturing", "size": 0}]}
+        return {"items": [{"id": "file-cap-1", "file_name": "cap.jpg",
+                           "request_id": rid, "state": "ready", "size": 71012}]}
+
+    def fake_download_a(gw_obj, file_id, out_dir, store=None, retry=1):
+        downloaded_a.append(file_id)
+        assert len(polls_a) >= 2  # 确认 ready 后才触发下载
+        p = tmp_path / f"{file_id}.jpg"
+        p.write_bytes(b"\xff\xd8\xff\xe0ready")
+        return {"file_id": file_id, "local_path": str(p), "sha256": "abc",
+                "size": p.stat().st_size, "download_state": "DOWNLOADED"}
+
+    gw_a.submit = submit_timeout_a
+    gw_a.query = lambda rid, topic="control": None
+    gw_a.media_list = media_list_a
+    monkeypatch.setattr("resources.tools._robot.media.download", fake_download_a)
+    clock_a = FakeClock()
+    out_a = handlers.dispatch(
+        "photo_capture", {"camera_channel": 1},
+        _ctx(gw_a, tmp_path, step_id="cap-a", clock=clock_a, sleeper=clock_a.sleep),
+    )
+    assert out_a["phase"] == "SUCCEEDED" and out_a["code"] == "OK"
+    assert downloaded_a == ["file-cap-1"]
+    assert "media_timeout_reconciled" in out_a["warnings"]
+
+    # Case B: stuck capturing until deadline
+    gw_b = FakeGw()
+    downloaded_b = []
+
+    def submit_timeout_b(topic, env):
+        gw_b.submitted.append((topic, env))
+        raise GatewayError("read timeout", timed_out=True)
+
+    gw_b.submit = submit_timeout_b
+    gw_b.query = lambda rid, topic="control": None
+    gw_b.media_list = lambda **filters: {
+        "items": [{"id": "file-cap-stuck", "file_name": "stuck.jpg",
+                   "request_id": filters.get("request_id"),
+                   "state": "capturing", "size": 0}]
+    }
+    monkeypatch.setattr(
+        "resources.tools._robot.media.download",
+        lambda *a, **kw: downloaded_b.append(a),
+    )
+    clock_b = FakeClock()
+    out_b = handlers.dispatch(
+        "photo_capture", {"camera_channel": 1},
+        _ctx(gw_b, tmp_path, step_id="cap-b", clock=clock_b, sleeper=clock_b.sleep),
+    )
+    assert out_b["phase"] == "TIMEOUT" and out_b["code"] == "TIMEOUT"
+    assert downloaded_b == []
+    assert "photo_still_capturing" in out_b["warnings"]
+
+
+def test_ptz_position_and_center_timeout_expose_ws_last_error(tmp_path, monkeypatch):
+    """定位或回中无遥测超时时，应透出 hmtd_ws.LAST_ERROR 以便上板直查根因。"""
+    from resources.tools._robot import hmtd_ws as hmtd_ws_mod
+
+    diag = "HM 只读遥测依赖 websocket-client 未安装：mock"
+    monkeypatch.setattr(hmtd_ws_mod, "LAST_ERROR", diag)
+
+    for action, params in (
+        ("ptz_position_set", {"channel": 2, "t": -15.0}),
+        ("ptz_center", {"channel": 2}),
+    ):
+        gw = FakeGw()
+        orig_status = gw.status
+
+        def no_telemetry_status(_orig=orig_status):
+            snap = _orig()
+            snap["osd"]["extensions"]["hmtd"]["measurements"] = {}
+            return snap
+
+        gw.status = no_telemetry_status
+        clock = FakeClock()
+        out = handlers.dispatch(
+            action, params,
+            _ctx(gw, tmp_path, step_id=f"ws-err-{action}",
+                 clock=clock, sleeper=clock.sleep),
+        )
+        assert out["phase"] == "TIMEOUT" and out["code"] == "TIMEOUT"
+        assert out["data"].get("ws_error") == diag
+        assert diag in out["message"]
+        assert diag in out["data"].get("reason", "")

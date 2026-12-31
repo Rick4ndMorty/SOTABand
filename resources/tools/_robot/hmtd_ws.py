@@ -27,9 +27,9 @@
   降级返回 None，由上层按“遥测未知/超时”处理，绝不伪造数据。
 - 控制链路不受影响：定位/转动/变焦/回中/停止/拍照/测温仍走本地 HTTP 指令
   接口；本模块只给 `LocalGateway.status()` 叠加遥测用。
-- 真机实测与待验证边界（2026-12-28 板卡实测）：Node 短连接只发认证帧收首帧即断
-  未触发 LOCAL_PRIORITY，板卡与网关时钟一致；Python websocket-client 驱动的
-  长稳与并发占用表现仍待上板整链实跑确认。
+- 真机实测与待验证边界（2026-12-28 / 2026-12-30 板卡实测）：Node 短连接只发认证帧收首帧即断
+  未触发 LOCAL_PRIORITY，板卡与网关时钟一致，位置帧刷新周期稳定在 2.7–2.8 秒；
+  Python websocket-client 驱动的长稳与并发占用表现仍待上板整链实跑确认。
 - 触发移除条件：企业在本机 HTTP 提供正式读口（如 `GET /api/hmtd` 或把扩展
   测量并入 `/api/status.osd`）后，删除本模块及 local_http 的叠加逻辑。
 """
@@ -53,9 +53,10 @@ _WS_PATH = "/accessories/hmtd/ws/{channel}"
 # 与《PROTOCOLV1.1-Ex-video-HM-TD5537T-7.md》第 7 节一致：位置/温度超过 10 秒过期。
 STALE_AFTER_MS = 10000
 
-# 一次读取的预算：实测首帧 state 在连接后约 20ms 内到达；超时短一点避免拖慢工具。
-_RECV_TIMEOUT_S = 0.4
-_TOTAL_WAIT_S = 1.2
+# 一次读取的预算：实测首帧 state 在空载时约 20ms 内到达；为 RK3588 高负载握手抖动
+# 留足余量，同时严格低于网关约 2.6 秒开始推送二进制预览帧的窗口。
+_RECV_TIMEOUT_S = 0.8
+_TOTAL_WAIT_S = 2.0
 
 # 短缓存：避免同一次动作内 status() 被连调时重复建连；失败也短缓存，避免反复打网关。
 _CACHE_TTL_S = 0.4

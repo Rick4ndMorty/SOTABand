@@ -15,13 +15,32 @@
   不是第二套权威；真机链路稳定后再收口删重，不是遗漏。
 - 业务幂等（`_send`）只在缓存结果为成功时复用；失败/超时结果不占用幂等键，
   同参重试会下发新请求（人工重试，不是自动重试）。
-- 真机实测与待闭环项（2026-12-28 板卡手工抓数已校准）：
+- 真机实测与待闭环项（2026-12-28 / 2026-12-30 板卡手工抓数已校准）：
   已通过板卡本机回环抓数证实：只读 WS 短连接（收首帧即断）不触发 LOCAL_PRIORITY、
-  板卡与网关时钟一致、`ptz_*` 均返回 `SUCCEEDED`（`evidence=sdk`，定位实测误差
-  0.01°–0.05° 在 `1°/0.2` 容差内）、拍照返回 `SUCCEEDED` 终态（`evidence=gateway`）、
-  单次测温终态仅 `evidence=gateway` 且本地 HTTP 与只读 WS 均拿不到温度数值；
-  待闭环项为单次测温取数路径拍板、`z/t` 到位耗时采样、拍照时导航位姿一致性核对，
-  以及 Python 工具整链上板长稳联调。
+  板卡与网关时钟一致、WS 刷新周期 2.7–2.8s、`ptz_*` 均返回 `SUCCEEDED`
+  （`evidence=sdk`，定位实测误差 0.01°–0.05° 在 `1°/0.2` 容差内）、四方向正负号
+  与 `orchestrator.py` 完全一致、`ptz_center` 不重置变焦 `z`、俯仰转速约 `9.5°/s`
+  （满幅 180° 约 18–19s）、`z: 1→2` 约 1.56s、拍照返回 `SUCCEEDED` 终态
+  （`evidence=gateway`）、EXIF `pose.valid=false` 与 `/api/status.navigation.live=false`
+  一致、单次测温终态仅 `evidence=gateway` 且本地 HTTP 与只读 WS 均拿不到温度数值；
+  待闭环项为单次测温取数路径拍板与 Python 工具整链上板长稳联调。
+- 架构边界与后续拆分说明（2026-12-30）：
+  `_robot` 共享库是面向整台机器狗的通用控制基础设施（安全门 `policy.py`、
+  信封 `envelope.py`、网关通信 `local_http.py`、错误码 `errors.py`、幂等
+  `dedup.py`、存储 `store.py`、完成规则 `state.py` 与分派表 `handlers/__init__.py`
+  均独立且通用）；`ptz-closed-loop-control` 只是调用这套底座的薄云台工具壳，
+  并非把基础设施塞进云台功能。
+  唯一暂时的共置点在本文件：当前尚只有「HM 双光谱云台 / 拍照 / 测温」这一类
+  写入型控制域，故把所有控制动作都会复用的通用发令与对账引擎函数（`_send`、
+  `_poll_terminal`、`_reconcile_after_submit_timeout`、`_persist`、
+  `_failed_result`、`_normalize_receipt`）暂留在本文件内。
+  TRADEOFF: 真机首验前不提前拆分 `handlers/ptz.py` 内的通用发令/轮询/超时对账引擎 |
+  降低: 上板验收前拆 1850 行大文件带来的回归风险与跨文件跳转接口成本 |
+  增加: 接入第二类机器狗控制能力前需先完成一次引擎抽离，且当前单文件体积偏大 |
+  触发重构条件: 接入第二类控制能力（如巡逻路线 `route_task_*`、声光播报或导航等，
+  需要新增 `handlers/route.py` 等处理器）时，第一步先把上述通用函数抽至
+  `resources/tools/_robot/command_runner.py`，再让新旧处理器共同复用，并只在
+  `actions.py`、`policy.py`、`state.py`、`handlers/__init__.py` 各登记一行。
 """
 from __future__ import annotations
 
@@ -30,7 +49,7 @@ import math
 import time
 
 from .. import caps as caps_mod
-from .. import dedup, envelope, errors, media, progress, result, state
+from .. import dedup, envelope, errors, hmtd_ws as hmtd_ws_mod, media, progress, result, state
 from ..envelope import now_ms
 from ..local_http import GatewayError
 
@@ -463,6 +482,188 @@ def _reuse_will_hit(ctx: dict, biz_action: str) -> bool:
     return cached is not None and _cached_result_is_success(cached)
 
 
+def _reconcile_photo_from_media(gw, request_id: str, *,
+                                rule: state.CompletionRule | None = None,
+                                ctx: dict | None = None,
+                                deadline: float | None = None,
+                                warnings: list[str] | None = None) -> dict | None:
+    """拍照提交超时后按 request_id 反查媒体库对账。
+
+    真机事实（12-28 §7.4 与脱敏媒体库样例）：新拍照片在媒体库先处于
+    `state="capturing"`、`size=0`，数十秒后才转为 `state="ready"`。
+    这里只认领 `state == "ready"` 的条目；若查到 `capturing`，在剩余
+    `deadline` 预算内轮询等待其就绪，绝不拿未落盘占位项去下载。
+    """
+    media_list = getattr(gw, "media_list", None)
+    if not callable(media_list):
+        return None
+    ctx = ctx or {}
+    clock = ctx.get("clock", time.monotonic)
+    sleeper = ctx.get("sleeper", time.sleep)
+    interval = (max(0.0, rule.poll_interval_ms / 1000.0)
+                if rule is not None else 1.0)
+    saw_capturing = False
+    while True:
+        try:
+            body = media_list(request_id=request_id, page=1, page_size=5) or {}
+        except Exception:
+            body = None
+        items = body.get("items") if isinstance(body, dict) else None
+        capturing_now = False
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict) or item.get("request_id") != request_id:
+                    continue
+                fid = item.get("id")
+                if not isinstance(fid, str) or not fid:
+                    continue
+                item_state = item.get("state")
+                if item_state == "ready":
+                    return {
+                        "outcome": {
+                            "phase": "SUCCEEDED",
+                            "final": True,
+                            "code": "OK",
+                            "message": "Reconciled from media library after submit timeout",
+                            "evidence": "gateway",
+                        },
+                        "data": {
+                            "file_id": fid,
+                            "file_name": item.get("file_name"),
+                        },
+                    }
+                if item_state == "capturing":
+                    capturing_now = True
+                    saw_capturing = True
+        if not capturing_now or deadline is None:
+            break
+        now = clock()
+        if now >= deadline:
+            break
+        sleeper(min(interval, max(0.0, deadline - now)))
+    if saw_capturing and warnings is not None and "photo_still_capturing" not in warnings:
+        warnings.append("photo_still_capturing")
+    return None
+
+
+def _wait_media_ready(gw, file_id: str, *,
+                      request_id: str,
+                      ctx: dict,
+                      rule: state.CompletionRule,
+                      deadline: float,
+                      warnings: list[str]) -> bool:
+    """拍照正常拿到 file_id 后等待媒体条目从 capturing 转为 ready，避免早下报 4xx。"""
+    media_list = getattr(gw, "media_list", None)
+    if not callable(media_list):
+        return True
+    clock = ctx.get("clock", time.monotonic)
+    sleeper = ctx.get("sleeper", time.sleep)
+    interval = max(0.0, rule.poll_interval_ms / 1000.0)
+    saw_capturing = False
+    while True:
+        try:
+            body = media_list(request_id=request_id, page=1, page_size=5) or {}
+        except Exception:
+            return True
+        items = body.get("items") if isinstance(body, dict) else None
+        if not isinstance(items, list):
+            return True
+        capturing_now = False
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("id")
+            item_rid = item.get("request_id")
+            if item_id != file_id and item_rid != request_id:
+                continue
+            item_state = item.get("state")
+            if item_state == "ready":
+                return True
+            if item_state == "capturing":
+                capturing_now = True
+                if not saw_capturing:
+                    progress.emit(ctx, f"照片 {file_id} 采集中（capturing），等待落盘就绪")
+                saw_capturing = True
+                break
+        if not capturing_now:
+            return True
+        now = clock()
+        if now >= deadline:
+            break
+        sleeper(min(interval, max(0.0, deadline - now)))
+    if saw_capturing and "photo_still_capturing" not in warnings:
+        warnings.append("photo_still_capturing")
+    return False
+
+
+def _reconcile_after_submit_timeout(gw, rid: str, tool: str,
+                                    rule: state.CompletionRule, ctx: dict, *,
+                                    deadline: float, wait_final: bool,
+                                    warnings: list[str],
+                                    thermal_source: list[str]) -> dict | None:
+    """POST 提交超时先查同 request_id 回执（TIMEOUT 先查）；拍照再兜底反查媒体库。"""
+    progress.emit(ctx, "提交超时：先按同请求编号查回执对账（结果未知，不重发）")
+    warnings.append("submit_timeout_reconciled")
+    got = None
+    try:
+        got = gw.query(rid, "control")
+    except GatewayError:
+        got = None
+
+    if isinstance(got, dict) and got.get("status_code") in (None, 200, 202):
+        body = got.get("body") if "body" in got else got
+        norm = _normalize_receipt(body, rid)
+        if norm is not None:
+            if not wait_final and not _is_failure(norm):
+                msg = (norm.get("outcome") or {}).get("message")
+                return {
+                    "request_id": rid, "reused": False,
+                    "receipt": _accepted_receipt(msg),
+                    "warnings": warnings, "thermal_stats": None,
+                }
+            if _is_final(norm):
+                stats = None
+                if tool == "thermal_measure_once":
+                    stats = _thermal_from_body(body, rid)
+                    if stats is not None:
+                        thermal_source.append("vendor_event")
+                    elif not _is_failure(norm):
+                        stats = _thermal_stats_from_status(ctx, rid)
+                        if stats is not None:
+                            thermal_source.append("status_measurement")
+                return {
+                    "request_id": rid, "reused": False, "receipt": norm,
+                    "warnings": warnings, "thermal_stats": stats,
+                    "thermal_stats_source": thermal_source[0] if thermal_source else None,
+                }
+            if wait_final:
+                receipt, stats = _poll_terminal(
+                    gw, rid, rule, ctx, deadline=deadline,
+                    thermal=(tool == "thermal_measure_once"),
+                    stats_probe=(lambda: _thermal_stats_from_status(ctx, rid))
+                    if tool == "thermal_measure_once" else None,
+                    stats_source=thermal_source,
+                )
+                if receipt is not None:
+                    return {
+                        "request_id": rid, "reused": False, "receipt": receipt,
+                        "warnings": warnings, "thermal_stats": stats,
+                        "thermal_stats_source": thermal_source[0] if thermal_source else None,
+                    }
+
+    if tool == "photo_capture":
+        reconciled = _reconcile_photo_from_media(
+            gw, rid, rule=rule, ctx=ctx, deadline=deadline, warnings=warnings,
+        )
+        if reconciled is not None:
+            warnings.append("media_timeout_reconciled")
+            return {
+                "request_id": rid, "reused": False, "receipt": reconciled,
+                "warnings": warnings, "thermal_stats": None,
+            }
+    return None
+
+
 def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
           rule: state.CompletionRule, *, deadline: float,
           dedup_enabled: bool = True, wait_final: bool = True) -> dict:
@@ -544,7 +745,13 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
         ack = gw.submit("control", env)
     except GatewayError as exc:
         if getattr(exc, "timed_out", False):
-            progress.emit(ctx, "提交超时：结果未知（不代表未执行）")
+            reconciled = _reconcile_after_submit_timeout(
+                gw, rid, tool, rule, ctx, deadline=deadline,
+                wait_final=wait_final, warnings=warnings,
+                thermal_source=thermal_source,
+            )
+            if reconciled is not None:
+                return reconciled
             return {"request_id": rid, "reused": False, "receipt": None,
                     "error": {"phase": "TIMEOUT", "code": "TIMEOUT",
                               "message": "网关请求超时，结果未知（不代表未执行）",
@@ -589,6 +796,27 @@ def _send(ctx: dict, tool: str, action: str, params: dict, biz_action: str,
             _emit_receipt_phase(ctx, norm)
             return {"request_id": rid, "reused": False, "receipt": norm,
                     "warnings": warnings, "thermal_stats": stats}
+        if (tool == "thermal_measure_once" and norm is not None
+                and _is_final(norm) and not _is_failure(norm) and stats is None):
+            # 网关已终态完成：只查一次回执事件与一次状态测量项，不无意义空转 25 秒
+            try:
+                got = gw.query(rid, "control")
+            except GatewayError:
+                got = None
+            if isinstance(got, dict) and got.get("status_code") in (None, 200, 202):
+                qbody = got.get("body") if "body" in got else got
+                found = _thermal_from_body(qbody, rid)
+                if found:
+                    stats = found
+                    thermal_source.append("vendor_event")
+            if stats is None:
+                stats = _thermal_stats_from_status(ctx, rid)
+                if stats is not None:
+                    thermal_source.append("status_measurement")
+            _emit_receipt_phase(ctx, norm)
+            return {"request_id": rid, "reused": False, "receipt": norm,
+                    "warnings": warnings, "thermal_stats": stats,
+                    "thermal_stats_source": thermal_source[0] if thermal_source else None}
         receipt, late_stats = _poll_terminal(
             gw, rid, rule, ctx, deadline=deadline,
             thermal=(tool == "thermal_measure_once"),
@@ -808,8 +1036,9 @@ def position(params: dict, ctx: dict) -> dict:
     # 快照里的位置遥测：真机 /api/status 本身没有，靠 LocalGateway 叠加的只读
     # WebSocket 测量块（临时方案，见 _robot/hmtd_ws.py）；读不到时 settled 保持
     # False 并走到下方 TIMEOUT 分支，不把“受理”当“到位”。
-    # 2026-12-28 真机实测 WS position 为 LIVE 且随指令到位（实测误差 0.01°–0.05°
-    # 在 1°/0.2 容差内）；z/t 轴到位耗时与 Python 整链 25s 预算尚待上板实测。
+    # 2026-12-28 / 2026-12-30 真机实测 WS position 为 LIVE（刷新周期 2.7–2.8s）
+    # 且随指令到位（实测误差 0.01°–0.05° 在 1°/0.2 容差内）；俯仰约 9.5°/s、
+    # z: 1→2 约 1.56s，Python 工具整链上板长稳仍待实跑确认。
     reported = None
     quality = {"status": "UNKNOWN"}
     settled = False
@@ -869,16 +1098,23 @@ def position(params: dict, ctx: dict) -> dict:
             },
         }
         if not settled:
+            ws_err = hmtd_ws_mod.LAST_ERROR if reported is None else None
+            msg = "云台未在预算内到达目标位置"
+            reason = "云台未在预算内到位；已下发请求不代表到位"
+            if ws_err:
+                data["ws_error"] = ws_err
+                msg = f"{msg}（{ws_err}）"
+                reason = f"{reason}（{ws_err}）"
             timeout_receipt = {
                 "outcome": {
                     "phase": "TIMEOUT",
                     "final": True,
                     "code": "TIMEOUT",
-                    "message": "云台未在预算内到达目标位置",
+                    "message": msg,
                     "evidence": "telemetry",
                 }
             }
-            data["reason"] = "云台未在预算内到位；已下发请求不代表到位"
+            data["reason"] = reason
             out = result.build(
                 tool=tool, request_id=rid,
                 mission_id=ctx.get("mission_id") or "",
@@ -939,12 +1175,13 @@ def stop(params: dict, ctx: dict) -> dict:
 
     rule = state.CompletionRule.for_tool(tool)
     deadline = _deadline_for(ctx, rule.budget_ms)
-    # SAFE 停止类按 ToolSchema §1.4/T-12：不等待、不阻塞，受理即返回（evidence=gateway）；
-    # 调用方需要再用状态/遥测确认是否停住，本工具不把受理当“已停稳”。
-    # 2026-12-28 真机实测 ptz_stop 返回 SUCCEEDED（evidence=sdk）且 move 补停后停稳；
-    # 本处按受理即成功（T-12）返回，若需进一步确认停稳由调用方查状态/遥测。
+    wait_final = bool(ctx.get("_wait_stop_final"))
+    if wait_final:
+        # 内部联动补停（move/zoom 结束、失败收尾）：短等终态最多 3 秒，防紧接下发撞
+        # HM-TD 单任务串行 RATE_LIMITED；独立 SAFE ptz_stop 仍受理即返回不阻塞。
+        deadline = min(deadline, clock() + 3.0)
     sent = _send(ctx, tool, "ptz_stop", {"channel": channel}, "ptz_stop", rule,
-                 deadline=deadline, wait_final=False)
+                 deadline=deadline, wait_final=wait_final)
     receipts_data = {"accepted": False}
     early = _build_from_transfer(ctx, tool, sent, receipts_data, started=started)
     if early is not None:
@@ -986,6 +1223,7 @@ def _follow_stop(ctx: dict, channel: int) -> dict:
     progress.emit(ctx, f"补发停止云台（通道 {channel}）")
     stop_ctx = dict(ctx)
     stop_ctx.pop("_policy_decision", None)
+    stop_ctx["_wait_stop_final"] = True
     try:
         tr = _dispatch("ptz_stop", {"channel": channel}, stop_ctx)
     except Exception as exc:
@@ -1160,8 +1398,8 @@ def zoom(params: dict, ctx: dict) -> dict:
 def center(params: dict, ctx: dict) -> dict:
     """ptz_center：HM 回设备初始位置（不是改零位）；读实时位置遥测确认稳定。
 
-    2026-12-28 真机实测 ptz_center 可回设备初始位并回归 WS position（1°/0.2 容差内）；
-    25 秒预算在 Python 整链长跑中尚待上板实测。
+    2026-12-28 / 2026-12-30 真机实测 ptz_center 可在 2.06–4.86s 内回设备初始位
+    （仅回归 p/t，不重置变焦 z）；Python 工具整链上板长稳尚待实跑确认。
     """
     tool = "ptz_center"
     clock = ctx.get("clock", time.monotonic)
@@ -1214,7 +1452,12 @@ def center(params: dict, ctx: dict) -> dict:
     reported = None
     quality = {"status": "UNKNOWN"}
     settled = False
-    home_target = ctx.get("home_position") if isinstance(ctx.get("home_position"), dict) else None
+    # 仅比对 p/t 两轴，避免 ptz_zoom 残留倍率变化把后续 ptz_center 卡死超时
+    raw_home = ctx.get("home_position") if isinstance(ctx.get("home_position"), dict) else None
+    home_target = (
+        {axis: raw_home[axis] for axis in ("p", "t") if raw_home.get(axis) is not None}
+        if raw_home else None
+    ) or None
     first_sample = None
     first_recv = None
     polls = 0
@@ -1286,16 +1529,23 @@ def center(params: dict, ctx: dict) -> dict:
                 "samples": samples,
             }}
     if not settled:
+        ws_err = hmtd_ws_mod.LAST_ERROR if reported is None else None
+        msg = "云台回中后未在预算内确认稳定位置"
+        reason = "回中回执已受理，但未读到回中后的稳定位置遥测"
+        if ws_err:
+            data["ws_error"] = ws_err
+            msg = f"{msg}（{ws_err}）"
+            reason = f"{reason}（{ws_err}）"
         timeout_receipt = {
             "outcome": {
                 "phase": "TIMEOUT",
                 "final": True,
                 "code": "TIMEOUT",
-                "message": "云台回中后未在预算内确认稳定位置",
+                "message": msg,
                 "evidence": "telemetry",
             }
         }
-        data["reason"] = "回中回执已受理，但未读到回中后的稳定位置遥测"
+        data["reason"] = reason
         out = result.build(
             tool=tool, request_id=rid,
             mission_id=ctx.get("mission_id") or "",
@@ -1401,6 +1651,12 @@ def photo(params: dict, ctx: dict) -> dict:
             retryable=True,
         )
 
+    # 真机 2026-12-28：拍照终态回执返回 file_id 后，媒体库条目可能仍为
+    # state="capturing"（size=0），先在剩余预算内等待 state="ready" 再下载。
+    _wait_media_ready(
+        ctx["gw"], file_id,
+        request_id=rid, ctx=ctx, rule=rule, deadline=deadline, warnings=warnings,
+    )
     # 立即下载并计算哈希（下载链接 60 秒一次性）。
     out_dir = ctx.get("out_dir") or "."
     progress.emit(ctx, f"拍照成功（文件 {file_id}），开始下载并校验")
@@ -1443,12 +1699,26 @@ def photo(params: dict, ctx: dict) -> dict:
 
     exif_pose = (caps_mod.normalize_pose(exif_meta.get("pose"))
                  if exif_meta and isinstance(exif_meta.get("pose"), dict) else None)
-    pose = exif_pose
-    if pose is None:
-        pose = caps_mod.normalize_pose(rdata.get("pose")) if rdata.get("pose") else None
-    if pose is None:
-        pose = caps_mod.pose_from_status(snap) if snap else {
-            "x": 0.0, "y": 0.0, "yaw": 0.0, "valid": False, "map_id": None}
+    receipt_pose = caps_mod.normalize_pose(rdata.get("pose")) if rdata.get("pose") else None
+    status_pose = caps_mod.pose_from_status(snap) if snap else None
+    if exif_pose is not None and exif_pose.get("valid") is True:
+        pose = exif_pose
+        pose_source = "exif"
+    else:
+        if exif_pose is not None and exif_pose.get("valid") is False:
+            if "exif_pose_invalid" not in warnings:
+                warnings.append("exif_pose_invalid")
+        if receipt_pose is not None and receipt_pose.get("valid") is True:
+            pose = receipt_pose
+            pose_source = "receipt"
+        elif status_pose is not None and status_pose.get("valid") is True:
+            pose = status_pose
+            pose_source = "status_navigation"
+        else:
+            pose = exif_pose or receipt_pose or status_pose or {
+                "x": 0.0, "y": 0.0, "yaw": 0.0,
+                "valid": False, "map_id": None}
+            pose_source = "unavailable"
     if pose.get("map_id") is None:
         warnings.append("map_id_missing")
 
@@ -1478,6 +1748,7 @@ def photo(params: dict, ctx: dict) -> dict:
         "local_path": downloaded.get("local_path"),
         "sha256": downloaded.get("sha256"),
         "pose": pose,
+        "pose_source": pose_source,
         "ptz": ptz,
         "quality": quality,
         "download_state": download_state,

@@ -472,6 +472,12 @@ def _raise_if_invalid(action: str, params: dict) -> None:
         validator(params)
 
 
+# TRADEOFF: 本文件前半部分（`ACTIONS` 白名单注册表与 `validate_detail` 参数边界校验）
+# 是面向整台机器狗的通用基础设施；下方 `translate_operate` 专服务于
+# `ptz-closed-loop-control` 的扁平外部入参，当前暂留本文件避免过早新增碎模块 |
+# 降低: 单控制工具阶段的模块数量与跨文件导入接口成本 |
+# 增加: 通用动作注册表与单工具参数翻译函数共置同一文件 |
+# 触发重构条件: 接入第二个控制类内置工具并需要各自的外部参数翻译器时，迁回对应工具专用模块
 def translate_operate(params: dict | None = None) -> dict:
     """把 ptz-closed-loop-control(operate) 的外部参数翻成受限动作序列。
 

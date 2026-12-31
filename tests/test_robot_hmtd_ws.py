@@ -274,3 +274,10 @@ def test_measurements_from_state_freshness_covers_temperature_and_capture():
     assert got["temperature"]["value"] is None
     assert got["temperature_capture"]["status"] == "STALE"
     assert got["temperature_capture"]["value"] is None
+
+
+def test_hmtd_ws_timeout_budgets_stay_below_preview_push():
+    """放宽握手预算至 0.8s/2.0s 抗抖动，同时低于网关约 2.6s 推预览帧阈值。"""
+    assert hmtd_ws._RECV_TIMEOUT_S == 0.8
+    assert hmtd_ws._TOTAL_WAIT_S == 2.0
+    assert hmtd_ws._TOTAL_WAIT_S < 2.6

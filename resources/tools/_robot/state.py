@@ -9,11 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 # 各工具的完成判定（证据等级要求与预算）
+# 2026-12-30 真机实测俯仰转速约 9.5°/s（满幅 180° 约 18–19s）且 WS 刷新周期
+# 2.7–2.8s，ptz_position_set/ptz_center 放宽至 35000ms 为极限行程留足余量，
+# 不影响常规小角度 2–6s 即返回。
 RULES = {
-    "ptz_position_set": {"evidence": ("telemetry",), "poll_ms": 1500, "budget_ms": 25000},
+    "ptz_position_set": {"evidence": ("telemetry",), "poll_ms": 1500, "budget_ms": 35000},
     "ptz_move": {"evidence": ("gateway", "sdk", "telemetry"), "poll_ms": 500, "budget_ms": 5000},
     "ptz_zoom": {"evidence": ("gateway", "sdk", "telemetry"), "poll_ms": 500, "budget_ms": 5000},
-    "ptz_center": {"evidence": ("telemetry",), "poll_ms": 1000, "budget_ms": 25000},
+    "ptz_center": {"evidence": ("telemetry",), "poll_ms": 1000, "budget_ms": 35000},
     "ptz_stop": {"evidence": ("gateway", "sdk", "telemetry"), "poll_ms": 500, "budget_ms": 5000},
     "photo_capture": {"evidence": ("gateway", "server"), "poll_ms": 1000, "budget_ms": 25000},
     # HM §10.2：单次测温最终 command_result 的 evidence=gateway，温度值由
